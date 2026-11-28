@@ -71,7 +71,12 @@ from .triton_unified_attention import unified_attention
 
 @triton.jit
 def _segmented_kv_upcast(
-    value, dtype: tl.constexpr, native: tl.constexpr, pack: tl.constexpr = 1
+    value,
+    dtype: tl.constexpr,
+    native: tl.constexpr,
+    pack: tl.constexpr = 1,
+    from_table: tl.constexpr = False,
+    UPCAST_TABLE=None,
 ):
     if native:
         if pack == 4 and dtype == tl.bfloat16:
@@ -120,6 +125,12 @@ def _segmented_kv_upcast(
             pack=1,
         )
         return converted.to(dtype)
+    if from_table:
+        # Without a conversion instruction, Triton's software FP8 -> FP16
+        # cast spends an integer rebias and nine compare/select pairs on each
+        # element; one gather from a 256-entry table replaces them.
+        code = value.to(tl.uint8, bitcast=True).to(tl.int32)
+        return tl.load(UPCAST_TABLE + code).to(dtype)
     return value.to(dtype)
 
 
@@ -138,6 +149,7 @@ def _segmented_attention_stage(
     LSE,
     OUT,
     MM_PREFIX,
+    UPCAST_TABLE,
     Q0: tl.constexpr,
     Q1: tl.constexpr,
     O0: tl.constexpr,
@@ -176,6 +188,7 @@ def _segmented_attention_stage(
     QK_UNROLL: tl.constexpr,
     NATIVE_FP8_UPCAST: tl.constexpr,
     NATIVE_FP8_PACK: tl.constexpr,
+    TABLE_FP8_UPCAST: tl.constexpr,
 ):
     item, mb, split = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     seq, kh = item // HK, item % HK
@@ -319,7 +332,12 @@ def _segmented_attention_stage(
                     k = _segmented_kv_upcast(k.T, q.dtype, True, 4).T
                 else:
                     k = _segmented_kv_upcast(
-                        k, q.dtype, NATIVE_FP8_UPCAST, NATIVE_FP8_PACK
+                        k,
+                        q.dtype,
+                        NATIVE_FP8_UPCAST,
+                        NATIVE_FP8_PACK,
+                        TABLE_FP8_UPCAST,
+                        UPCAST_TABLE,
                     )
                 scores = tl.dot(q, k, scores)
             scores *= SCALE * 1.4426950408889634 * k_scale
@@ -398,14 +416,24 @@ def _segmented_attention_stage(
                 acc_low = tl.dot(
                     prob,
                     _segmented_kv_upcast(
-                        v_low, prob.dtype, NATIVE_FP8_UPCAST, NATIVE_FP8_PACK
+                        v_low,
+                        prob.dtype,
+                        NATIVE_FP8_UPCAST,
+                        NATIVE_FP8_PACK,
+                        TABLE_FP8_UPCAST,
+                        UPCAST_TABLE,
                     ),
                     acc_low,
                 )
                 acc_high = tl.dot(
                     prob,
                     _segmented_kv_upcast(
-                        v_high, prob.dtype, NATIVE_FP8_UPCAST, NATIVE_FP8_PACK
+                        v_high,
+                        prob.dtype,
+                        NATIVE_FP8_UPCAST,
+                        NATIVE_FP8_PACK,
+                        TABLE_FP8_UPCAST,
+                        UPCAST_TABLE,
                     ),
                     acc_high,
                 )
@@ -426,7 +454,12 @@ def _segmented_attention_stage(
                     acc = tl.dot(
                         p.to(Q.dtype.element_ty),
                         _segmented_kv_upcast(
-                            v, Q.dtype.element_ty, NATIVE_FP8_UPCAST, NATIVE_FP8_PACK
+                            v,
+                            Q.dtype.element_ty,
+                            NATIVE_FP8_UPCAST,
+                            NATIVE_FP8_PACK,
+                            TABLE_FP8_UPCAST,
+                            UPCAST_TABLE,
                         ),
                         acc,
                     )
@@ -439,6 +472,8 @@ def _segmented_attention_stage(
                                 Q.dtype.element_ty,
                                 NATIVE_FP8_UPCAST,
                                 NATIVE_FP8_PACK,
+                                TABLE_FP8_UPCAST,
+                                UPCAST_TABLE,
                             ),
                         )
                         * v_scale
@@ -523,6 +558,44 @@ def supports_segmented_native_fp8(dtype: torch.dtype, kv_dtype: torch.dtype) -> 
     from vllm.platforms.rocm import on_gfx12x
 
     return on_gfx12x()
+
+
+def uses_segmented_fp8_upcast_table(dtype: torch.dtype, kv_dtype: torch.dtype) -> bool:
+    """FP8 caches without native conversion are upcast by table gather."""
+    return (
+        kv_dtype.itemsize == 1
+        and dtype in (torch.float16, torch.bfloat16)
+        and not supports_segmented_native_fp8(dtype, kv_dtype)
+    )
+
+
+_FP8_UPCAST_TABLES: dict[
+    tuple[torch.device, torch.dtype, torch.dtype], torch.Tensor
+] = {}
+
+
+def get_fp8_upcast_table(
+    device: torch.device, kv_dtype: torch.dtype, dtype: torch.dtype
+) -> torch.Tensor:
+    """Return the `dtype` value of each of the 256 codes of a one-byte KV dtype.
+
+    PyTorch's own conversion fills the table, so every non-NaN code maps to
+    the value `.to(dtype)` gives and NaN codes map to NaN. Building a table
+    copies it to the device, so it must happen before graph capture; the
+    backend requests it in every forward, profile runs included.
+    """
+    key = (torch.device(device), kv_dtype, dtype)
+    table = _FP8_UPCAST_TABLES.get(key)
+    if table is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"The {kv_dtype} -> {dtype} upcast table for {device} must be "
+                "created before graph capture"
+            )
+        codes = torch.arange(256, dtype=torch.uint8)
+        table = codes.view(kv_dtype).to(dtype).to(device)
+        _FP8_UPCAST_TABLES[key] = table
+    return table
 
 
 def segmented_workspace_shapes(batch, query_cap, hq, hk, dim, splits):
@@ -868,6 +941,11 @@ def _launch_segmented_attention(
     native_fp8_upcast = mode != "normal" and supports_segmented_native_fp8(
         q.dtype, kc.dtype
     )
+    upcast_table = (
+        get_fp8_upcast_table(q.device, kc.dtype, q.dtype)
+        if uses_segmented_fp8_upcast_table(q.dtype, kc.dtype)
+        else None
+    )
     stage_grid = (
         batch * hk,
         triton.cdiv(qcap * (hq // hk), cfg["bm"]),
@@ -893,6 +971,7 @@ def _launch_segmented_attention(
         lse,
         out,
         mm_prefix_range,
+        upcast_table,
         q.stride(0),
         q.stride(1),
         out.stride(0),
@@ -924,6 +1003,7 @@ def _launch_segmented_attention(
         qk_unroll,
         bool(native_fp8_upcast),
         4 if native_fp8_upcast and mode == "native4" else 1,
+        upcast_table is not None,
     )
     stage_options = dict(
         num_warps=cfg["warps"],

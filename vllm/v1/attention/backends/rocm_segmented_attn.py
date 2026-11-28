@@ -31,9 +31,11 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
 )
 from vllm.v1.attention.ops.segmented_attention import (
+    get_fp8_upcast_table,
     get_segmented_attention_workspace,
     segmented_attention,
     segmented_attention_workspace_size,
+    uses_segmented_fp8_upcast_table,
 )
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -352,12 +354,16 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             )
         # Profile runs allocate the same fixed scratch used during graph replay.
         workspace = self._get_workspace(query.device)
+        quantized = is_quantized_kv_cache(self.kv_cache_dtype)
+        if quantized and uses_segmented_fp8_upcast_table(query.dtype, self.fp8_dtype):
+            # The FP8 upcast table cannot be built during graph capture either.
+            get_fp8_upcast_table(query.device, self.fp8_dtype, query.dtype)
         if attn_metadata is None:
             return output.fill_(0)
 
         num_actual_tokens = attn_metadata.num_actual_tokens
         key_cache, value_cache = self._split_kv_cache(kv_cache)
-        if is_quantized_kv_cache(self.kv_cache_dtype):
+        if quantized:
             key_cache = key_cache.view(self.fp8_dtype)
             value_cache = value_cache.view(self.fp8_dtype)
             if query.dtype == self.fp8_dtype and layer._q_scale_float != 1.0:
