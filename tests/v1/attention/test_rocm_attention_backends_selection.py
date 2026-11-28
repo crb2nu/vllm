@@ -163,7 +163,6 @@ def test_segmented_attention_admits_unified_fallback_features(
     )
 
     monkeypatch.setattr(rocm, "on_rdna", lambda: True)
-    monkeypatch.setattr(rocm, "on_gfx12x", lambda: True)
     sinks = torch.zeros(8) if has_sinks else None
 
     impl = RocmSegmentedAttentionImpl(
@@ -265,7 +264,6 @@ def test_segmented_attention_is_opt_in(monkeypatch):
     )
 
     monkeypatch.setattr(rocm, "on_rdna", lambda: True)
-    monkeypatch.setattr(rocm, "on_gfx12x", lambda: True)
     config = AttentionSelectorConfig(
         head_size=128,
         dtype=torch.bfloat16,
@@ -281,12 +279,39 @@ def test_segmented_attention_is_opt_in(monkeypatch):
     assert path == AttentionBackendEnum.ROCM_SEGMENTED_ATTN.get_path()
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
+def test_segmented_attention_accepts_fp8_kv_on_gfx11(monkeypatch, kv_cache_dtype):
+    from vllm.platforms import rocm
+    from vllm.platforms.interface import DeviceCapability
+    from vllm.v1.attention.backends import rocm_segmented_attn as segmented
+
+    monkeypatch.setattr(rocm, "on_rdna", lambda: True)
+    monkeypatch.setattr(rocm, "on_gfx12x", lambda: False)
+
+    reason = segmented.RocmSegmentedAttentionBackend.supports_combination(
+        128,
+        torch.float16,
+        kv_cache_dtype,
+        32,
+        False,
+        False,
+        False,
+        False,
+        DeviceCapability(11, 0),
+    )
+
+    assert reason is None
+    segmented.RocmSegmentedAttentionImpl(
+        8, 128, 128**-0.5, 2, None, None, kv_cache_dtype
+    )
+
+
 @pytest.mark.parametrize(
     "rdna,gfx12,kv_cache_dtype,error",
     [
         pytest.param(False, False, "auto", "requires AMD RDNA GPUs", id="cdna"),
         pytest.param(True, False, "auto", None, id="rdna3-bf16"),
-        pytest.param(True, False, "fp8", "requires gfx12", id="rdna3-fp8"),
+        pytest.param(True, False, "fp8", None, id="rdna3-fp8"),
         pytest.param(True, True, "fp8", None, id="rdna4-fp8"),
     ],
 )

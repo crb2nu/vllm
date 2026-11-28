@@ -214,6 +214,7 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
         del (
             head_size,
             dtype,
+            kv_cache_dtype,
             block_size,
             use_mla,
             has_sink,
@@ -223,11 +224,6 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
         )
         if not is_rdna():
             return "ROCM_SEGMENTED_ATTN requires AMD RDNA GPUs on ROCm"
-
-        from vllm.platforms.rocm import on_gfx12x
-
-        if kv_cache_dtype in ("fp8", "fp8_e4m3") and not on_gfx12x():
-            return "FP8 segmented attention requires gfx12"
         return None
 
 
@@ -262,10 +258,9 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             kv_sharing_target_layer_name,
             sinks,
         )
-        from vllm.platforms.rocm import on_gfx12x, on_rdna
+        from vllm.platforms.rocm import on_rdna
 
-        fp8 = kv_cache_dtype in ("fp8", "fp8_e4m3")
-        arch_supported = on_gfx12x() if fp8 else on_rdna()
+        arch_supported = on_rdna()
         gqa_ratio_supported = (
             num_kv_heads > 0
             and num_heads % num_kv_heads == 0
@@ -280,8 +275,8 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             and alibi_slopes is None
         ):
             raise ValueError(
-                "ROCM_SEGMENTED_ATTN requires decoder attention on RDNA "
-                "(gfx12 for FP8), head size 64, 128, 256 or 512, GQA ratio 1-16, and "
+                "ROCM_SEGMENTED_ATTN requires decoder attention on RDNA, "
+                "head size 64, 128, 256 or 512, GQA ratio 1-16, and "
                 "does not support ALiBi."
             )
         # Startup tuning and target/draft compilation must share a Triton cache.

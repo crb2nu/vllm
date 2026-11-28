@@ -109,8 +109,7 @@ vllm serve google/gemma-4-31B-it \
 
 `ROCM_SEGMENTED_ATTN` is an opt-in backend for supported AMD RDNA GPUs. It
 supports Gemma 4 image-prefix attention with BF16 or FP8 KV cache, including
-multiple image ranges and the model's sliding-window clamping. FP8 KV cache
-requires gfx12 hardware.
+multiple image ranges and the model's sliding-window clamping.
 
 For example, serve an FP8 Gemma 4 checkpoint with image inputs enabled:
 
