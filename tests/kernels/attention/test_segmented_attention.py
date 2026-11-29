@@ -82,13 +82,13 @@ def test_segmented_native_fp8_upcast_all_encodings(pack):
 @pytest.mark.parametrize(
     "dtype,kv_dtype,gfx12,table",
     [
-        # gfx12 converts BF16 queries natively from E4M3FN; nothing else does.
+        # gfx11 has no FP8 conversion instruction; gfx12 keeps its conversions.
         (torch.bfloat16, torch.float8_e4m3fn, False, True),
         (torch.bfloat16, torch.float8_e4m3fn, True, False),
         (torch.float16, torch.float8_e4m3fn, False, True),
-        (torch.float16, torch.float8_e4m3fn, True, True),
+        (torch.float16, torch.float8_e4m3fn, True, False),
         (torch.bfloat16, torch.float8_e4m3fnuz, False, True),
-        (torch.bfloat16, torch.float8_e4m3fnuz, True, True),
+        (torch.bfloat16, torch.float8_e4m3fnuz, True, False),
         # The kernel takes FP16/BF16 queries only, and 16-bit caches need no upcast.
         (torch.float32, torch.float8_e4m3fn, False, False),
         (torch.float32, torch.float8_e4m3fn, True, False),
@@ -96,7 +96,7 @@ def test_segmented_native_fp8_upcast_all_encodings(pack):
         (torch.bfloat16, torch.bfloat16, True, False),
     ],
 )
-def test_fp8_upcast_table_is_used_without_native_conversion(
+def test_fp8_upcast_table_is_used_on_gfx11_only(
     monkeypatch, dtype, kv_dtype, gfx12, table
 ):
     import sys

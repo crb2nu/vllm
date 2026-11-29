@@ -561,12 +561,12 @@ def supports_segmented_native_fp8(dtype: torch.dtype, kv_dtype: torch.dtype) -> 
 
 
 def uses_segmented_fp8_upcast_table(dtype: torch.dtype, kv_dtype: torch.dtype) -> bool:
-    """FP8 caches without native conversion are upcast by table gather."""
-    return (
-        kv_dtype.itemsize == 1
-        and dtype in (torch.float16, torch.bfloat16)
-        and not supports_segmented_native_fp8(dtype, kv_dtype)
-    )
+    """FP8 caches are upcast by table gather on gfx11; gfx12 is unchanged."""
+    if kv_dtype.itemsize != 1 or dtype not in (torch.float16, torch.bfloat16):
+        return False
+    from vllm.platforms.rocm import on_gfx12x
+
+    return not on_gfx12x()
 
 
 _FP8_UPCAST_TABLES: dict[
