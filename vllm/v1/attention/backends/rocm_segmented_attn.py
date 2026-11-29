@@ -31,9 +31,11 @@ from vllm.v1.attention.backends.utils import (
     get_num_attention_heads_from_layers,
 )
 from vllm.v1.attention.ops.segmented_attention import (
+    get_fp8_upcast_table,
     get_segmented_attention_workspace,
     segmented_attention,
     segmented_attention_workspace_size,
+    uses_segmented_fp8_upcast_table,
 )
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -212,6 +214,7 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
         del (
             head_size,
             dtype,
+            kv_cache_dtype,
             block_size,
             use_mla,
             has_sink,
@@ -221,11 +224,6 @@ class RocmSegmentedAttentionBackend(RocmAttentionBackend):
         )
         if not is_rdna():
             return "ROCM_SEGMENTED_ATTN requires AMD RDNA GPUs on ROCm"
-
-        from vllm.platforms.rocm import on_gfx12x
-
-        if kv_cache_dtype in ("fp8", "fp8_e4m3") and not on_gfx12x():
-            return "FP8 segmented attention requires gfx12"
         return None
 
 
@@ -260,10 +258,9 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             kv_sharing_target_layer_name,
             sinks,
         )
-        from vllm.platforms.rocm import on_gfx12x, on_rdna
+        from vllm.platforms.rocm import on_rdna
 
-        fp8 = kv_cache_dtype in ("fp8", "fp8_e4m3")
-        arch_supported = on_gfx12x() if fp8 else on_rdna()
+        arch_supported = on_rdna()
         gqa_ratio_supported = (
             num_kv_heads > 0
             and num_heads % num_kv_heads == 0
@@ -278,8 +275,8 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             and alibi_slopes is None
         ):
             raise ValueError(
-                "ROCM_SEGMENTED_ATTN requires decoder attention on RDNA "
-                "(gfx12 for FP8), head size 64, 128, 256 or 512, GQA ratio 1-16, and "
+                "ROCM_SEGMENTED_ATTN requires decoder attention on RDNA, "
+                "head size 64, 128, 256 or 512, GQA ratio 1-16, and "
                 "does not support ALiBi."
             )
         # Startup tuning and target/draft compilation must share a Triton cache.
@@ -352,12 +349,16 @@ class RocmSegmentedAttentionImpl(RocmAttentionImpl):
             )
         # Profile runs allocate the same fixed scratch used during graph replay.
         workspace = self._get_workspace(query.device)
+        quantized = is_quantized_kv_cache(self.kv_cache_dtype)
+        if quantized and uses_segmented_fp8_upcast_table(query.dtype, self.fp8_dtype):
+            # The FP8 upcast table cannot be built during graph capture either.
+            get_fp8_upcast_table(query.device, self.fp8_dtype, query.dtype)
         if attn_metadata is None:
             return output.fill_(0)
 
         num_actual_tokens = attn_metadata.num_actual_tokens
         key_cache, value_cache = self._split_kv_cache(kv_cache)
-        if is_quantized_kv_cache(self.kv_cache_dtype):
+        if quantized:
             key_cache = key_cache.view(self.fp8_dtype)
             value_cache = value_cache.view(self.fp8_dtype)
             if query.dtype == self.fp8_dtype and layer._q_scale_float != 1.0:

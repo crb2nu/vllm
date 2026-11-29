@@ -27,7 +27,7 @@ pytestmark = [
 
 requires_gfx12 = pytest.mark.skipif(
     not (has_rdna_device and on_gfx12x()),
-    reason="Segmented attention with FP8 KV requires gfx12",
+    reason="Native FP8 conversion requires gfx12",
 )
 
 
@@ -77,6 +77,69 @@ def test_segmented_native_fp8_upcast_all_encodings(pack):
     torch.testing.assert_close(output, expected, atol=0, rtol=0, equal_nan=True)
     zero = expected == 0
     assert torch.equal(torch.signbit(output[zero]), torch.signbit(expected[zero]))
+
+
+@pytest.mark.parametrize(
+    "dtype,kv_dtype,gfx12,table",
+    [
+        # gfx11 has no FP8 conversion instruction; gfx12 keeps its conversions.
+        (torch.bfloat16, torch.float8_e4m3fn, False, True),
+        (torch.bfloat16, torch.float8_e4m3fn, True, False),
+        (torch.float16, torch.float8_e4m3fn, False, True),
+        (torch.float16, torch.float8_e4m3fn, True, False),
+        (torch.bfloat16, torch.float8_e4m3fnuz, False, True),
+        (torch.bfloat16, torch.float8_e4m3fnuz, True, False),
+        # The kernel takes FP16/BF16 queries only, and 16-bit caches need no upcast.
+        (torch.float32, torch.float8_e4m3fn, False, False),
+        (torch.float32, torch.float8_e4m3fn, True, False),
+        (torch.bfloat16, torch.bfloat16, False, False),
+        (torch.bfloat16, torch.bfloat16, True, False),
+    ],
+)
+def test_fp8_upcast_table_is_used_on_gfx11_only(
+    monkeypatch, dtype, kv_dtype, gfx12, table
+):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.ops import segmented_attention as segmented
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms.rocm",
+        SimpleNamespace(on_gfx12x=lambda: gfx12),
+    )
+    # The backend prefetch and the launcher share this one predicate.
+    assert segmented.uses_segmented_fp8_upcast_table(dtype, kv_dtype) == table
+
+
+@triton.jit
+def _table_fp8_upcast_test_kernel(source, table, output):
+    index = tl.arange(0, 256)
+    value = tl.load(source + index)
+    upcast = _segmented_kv_upcast(value, output.dtype.element_ty, False, 1, True, table)
+    tl.store(output + index, upcast)
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e4m3fnuz])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_segmented_table_fp8_upcast_all_encodings(kv_dtype, dtype):
+    from vllm.v1.attention.ops.segmented_attention import get_fp8_upcast_table
+
+    device = torch.device("cuda:0")
+    table = get_fp8_upcast_table(device, kv_dtype, dtype)
+    assert table is get_fp8_upcast_table(device, kv_dtype, dtype)
+    assert table.shape == (256,) and table.dtype == dtype and table.device == device
+    source = torch.arange(256, dtype=torch.int32, device=device).to(torch.uint8)
+    source = source.view(kv_dtype)
+    output = torch.empty(256, dtype=dtype, device=device)
+    _table_fp8_upcast_test_kernel[(1,)](source, table, output)
+    expected = source.to(dtype)
+    nan = torch.isnan(expected)
+    assert torch.equal(torch.isnan(output), nan)
+    # Zero, negative zero and the subnormals included, every non-NaN code has
+    # the bits the device conversion gives.
+    assert torch.equal(output[~nan].view(torch.int16), expected[~nan].view(torch.int16))
 
 
 def _make_paged_attention_case(
@@ -420,7 +483,6 @@ def test_segmented_bf16_d256_long_extend_matches_dense_reference():
     assert torch.isfinite(output).all() and relative.max().item() < 0.01
 
 
-@requires_gfx12
 @pytest.mark.parametrize(
     "query_len,heads,qk_amplitude,dim",
     [
@@ -521,6 +583,69 @@ def test_segmented_native_upcast_preserves_peaked_logits(
 
     monkeypatch.setattr(segmented, "select_segmented_config", native_config)
     test_segmented_fp8_long_extend_matches_dense_reference(256, 8, 16, dim)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_segmented_fp8_cache_matches_16bit_cache_of_its_values(dtype):
+    from vllm.v1.attention.ops.segmented_attention import (
+        run_segmented_attention,
+        select_segmented_config,
+        supports_segmented_native_fp8,
+    )
+
+    query_len, context_len, heads, dim = 16, 4080, 8, 256
+    case = _make_paged_attention_case(
+        [query_len],
+        [context_len],
+        num_heads=heads,
+        num_kv_heads=1,
+        head_size=dim,
+        block_size=1568,
+        fp8=True,
+    )
+    query = case["query"].to(dtype)
+    fp8_dtype = case["key_cache"].dtype
+    # Unit scales and one shared launch configuration: the D256 FP8 path then
+    # differs from the 16-bit one only in how K and V reach the dot products.
+    # Every E4M3 value is exact in FP16 and BF16.
+    one = torch.ones((), device=query.device)
+    config = dict(
+        select_segmented_config(
+            1,
+            query_len,
+            case["max_seq_len"],
+            heads,
+            1,
+            dim,
+            True,
+            native_fp8=supports_segmented_native_fp8(dtype, fp8_dtype),
+        ),
+        bm=32,
+    )
+    outputs = []
+    for key_cache, value_cache in (
+        (case["key_cache"], case["value_cache"]),
+        (case["key_cache"].to(dtype), case["value_cache"].to(dtype)),
+    ):
+        output = torch.empty_like(query)
+        run_segmented_attention(
+            query,
+            output,
+            key_cache,
+            value_cache,
+            case["block_table"],
+            case["starts"],
+            case["seq_lens"],
+            query_len,
+            case["max_seq_len"],
+            one,
+            one,
+            dim**-0.5,
+            config=config,
+        )
+        outputs.append(output)
+    assert torch.equal(outputs[0], outputs[1])
 
 
 def _tuning_candidate(bm: int) -> SegmentedAttentionConfig:
@@ -900,8 +1025,6 @@ def test_segmented_attention_ragged_unified_graph_replay(
     """Unified-cache segmented prefill follows metadata on graph replay."""
     from vllm.v1.attention.ops import segmented_attention as dispatcher
 
-    if kv_dtype.itemsize == 1 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     if force_splits is not None:
         original = dispatcher.select_segmented_config
         monkeypatch.setattr(
@@ -1038,8 +1161,6 @@ def test_segmented_attention_ragged_unified_graph_replay(
 def test_segmented_ragged_prefill_matches_dense_reference(
     fp8, force_splits, head_size, gqa_ratio
 ):
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     case = _make_paged_attention_case(
         [1, 2, 7, 129],
         [31, 64, 97, 128],
@@ -1069,8 +1190,6 @@ def test_rocm_segmented_attn_layout_cache_update(fp8, head_size):
         RocmSegmentedAttentionImpl,
     )
 
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     cache_dtype = torch.uint8 if fp8 else torch.bfloat16
     kv_cache_dtype = "fp8" if fp8 else "auto"
     impl = RocmSegmentedAttentionImpl(
@@ -1122,8 +1241,6 @@ def test_rocm_segmented_attn_cache_only_reader(
     )
     from vllm.v1.attention.ops import segmented_attention as dispatcher
 
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA cache readers (FP8 requires gfx12)")
     case = _make_paged_attention_case(
         [2, 1, 3],
         [17, 64, 129],
@@ -1245,8 +1362,6 @@ def test_segmented_mixed_causality_matches_dense_reference():
 @pytest.mark.parametrize("window_size", [1, 2048])
 @torch.inference_mode()
 def test_segmented_sliding_window_matches_dense_reference(fp8, causal, window_size):
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     case = _make_paged_attention_case(
         [8],
         [4096],
@@ -1274,8 +1389,6 @@ def test_segmented_sliding_window_matches_dense_reference(fp8, causal, window_si
 @pytest.mark.parametrize("head_size", [64, 128, 512])
 @torch.inference_mode()
 def test_segmented_sinks_match_dense_reference(fp8, window_size, head_size):
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     sinks = torch.linspace(
         -1.0,
         8.0,
@@ -1318,8 +1431,6 @@ def test_segmented_sink_split_reduce_matches_reference(fp8, window_size, query_l
         select_segmented_config,
     )
 
-    if fp8 and not on_gfx12x():
-        pytest.skip("RDNA segmented prefill (FP8 requires gfx12)")
     sinks = torch.linspace(-1.0, 8.0, 16, device="cuda:0")
     case = _make_paged_attention_case(
         [query_len],
@@ -1361,7 +1472,6 @@ def test_segmented_sink_split_reduce_matches_reference(fp8, window_size, query_l
     assert torch.isfinite(output).all() and relative.max().item() < 0.01
 
 
-@requires_gfx12
 @pytest.mark.parametrize("query_len,context_len", [(1, 8191), (8, 32760), (1, 131071)])
 @torch.inference_mode()
 def test_segmented_long_context_fp8_sinks_match_dense_reference(query_len, context_len):
@@ -1633,8 +1743,6 @@ def test_segmented_mm_prefix_matches_dense_reference(
     fp8, splits, head_size, kv_heads, window, clamp, causal
 ):
     """Ragged image/text rows reopen image keys before split reduction."""
-    if fp8 and not on_gfx12x():
-        pytest.skip("FP8 segmented attention requires gfx12")
     from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
 
     ranges = {0: [(0, 70), (72, 76)], 1: [], 2: [(1000, 2000)], 3: [(123, 137)]}
@@ -1705,8 +1813,6 @@ def test_segmented_mm_image_islands_match_dense_reference(
     fp8, count, overlap, clamp, causal
 ):
     """Independent images keep gaps; overlapping ranges form a connected union."""
-    if fp8 and not on_gfx12x():
-        pytest.skip("FP8 segmented attention requires gfx12")
     from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
 
     stride = 12 if overlap else 24
@@ -1757,8 +1863,6 @@ def test_segmented_mm_decode_and_fallback_match_dense_reference(
     fp8, query_len, window, clamp, causal, softcap
 ):
     """Single-query routing and unified softcap fallback preserve image masks."""
-    if fp8 and not on_gfx12x():
-        pytest.skip("FP8 segmented attention requires gfx12")
     from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
     from vllm.v1.attention.ops.segmented_attention import segmented_attention
 
